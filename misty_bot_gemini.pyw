@@ -42,6 +42,12 @@ IMG_DIR = os.path.join(BASE_DIR, "Images")
 MAP_PATH = os.path.join(IMG_DIR, "map_tower.png")
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 
+# === Фиксированные размеры (одинаковы на всех мониторах / DPI / разрешениях) ===
+APP_W, APP_H = 1360, 890          # размер окна программы
+VIEW_W, VIEW_H = 828, 675         # размер игрового viewport ("дырки" под Roblox)
+HOLE_X, HOLE_Y = 74, 39           # смещение viewport внутри окна приложения
+GAME_W, GAME_H = 828, 675         # эталонное разрешение: в нём заданы все координаты кликов/ROI
+
 os.makedirs(IMG_DIR, exist_ok=True)
 
 
@@ -91,9 +97,11 @@ class WinController:
             hy = (vt - rt) + 2
             hw = (vr - vl) - 4
             hh = (vb - vt) - 4
-            if hw > 100 and hh > 100:
+            # Hole должен быть фиксированного размера и целиком помещаться в окне:
+            # иначе на других мониторах/DPI Tk возвращает урезанные размеры.
+            if hw > 100 and hh > 100 and hx >= 0 and hy >= 0 and hx + hw <= rw and hy + hh <= rh:
                 return (rl, rt, rw, rh, hx, hy, hw, hh)
-        return (rl, rt, rw, rh, 74, 39, 828, 675)
+        return (rl, rt, rw, rh, HOLE_X, HOLE_Y, VIEW_W, VIEW_H)
 # === ЧАСТЬ 2 ===
     @staticmethod
     def align_windows(app_root, strip_border=True, topmost=True):
@@ -120,14 +128,24 @@ class WinController:
                 style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
                 style &= ~(win32con.WS_CAPTION | win32con.WS_THICKFRAME | win32con.WS_MINIMIZEBOX | win32con.WS_MAXIMIZEBOX | win32con.WS_SYSMENU)
                 win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, style)
+            # Фиксируем КЛИЕНТСКУЮ область окна Roblox строго в GAME_W x GAME_H,
+            # независимо от монитора/DPI/рамки — все координаты кликов эталонные.
+            cx, cy = rl + hx, rt + hy
+            cl, ct, cr, cb = win32gui.GetClientRect(hwnd)
+            cw, ch = max(1, cr - cl), max(1, cb - ct)
+            wr_l, wr_t, wr_r, wr_b = win32gui.GetWindowRect(hwnd)
+            off_x = (wr_r - wr_l - cw) // 2
+            off_y = wr_t - ct
+            target_w = GAME_W + 2 * off_x
+            target_h = GAME_H + abs(off_y) + off_x
             z_order = win32con.HWND_TOPMOST if topmost else win32con.HWND_NOTOPMOST
             win32gui.SetWindowPos(
                 hwnd,
                 z_order,
-                rl + hx,
-                rt + hy,
-                hw,
-                hh,
+                cx - off_x,
+                cy - off_y,
+                target_w,
+                target_h,
                 win32con.SWP_FRAMECHANGED | win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW,
             )
             if topmost:
@@ -226,8 +244,13 @@ class WinController:
         rect = WinController.get_client_rect(hwnd)
         if not rect:
             return
-        sx, sy, _, _ = rect
-        tx, ty = sx + int(rx), sy + int(ry)
+        sx, sy, cw, ch = rect
+        # Нормализация координат из эталонного разрешения GAME_W x GAME_H
+        # в фактический размер клиентской области окна Roblox.
+        # При корректном align_windows (cw==GAME_W) масштаб равен 1.0.
+        fx = rx * cw / float(GAME_W)
+        fy = ry * ch / float(GAME_H)
+        tx, ty = sx + int(round(fx)), sy + int(round(fy))
         WinController.focus_roblox(hwnd)
         WinController._send_mouse_abs(tx, ty, win32con.MOUSEEVENTF_MOVE)
         time.sleep(0.05)
@@ -245,8 +268,11 @@ class WinController:
         wx, wy, ww, wh = rect
         if ww < 760 or wh < 200:
             return False
+        # Точка проверяется в эталонных координатах, масштабируется под фактический размер окна
+        px = int(723 * ww / float(GAME_W))
+        py = int(117 * wh / float(GAME_H))
         with mss.mss() as sct:
-            mon = {"left": wx + 723, "top": wy + 117, "width": 24, "height": 20}
+            mon = {"left": wx + px, "top": wy + py, "width": 24, "height": 20}
             raw = np.array(sct.grab(mon))
         roi = cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
         b, g, r = cv2.split(roi)
@@ -296,9 +322,14 @@ class VisionEngine:
         if not rect:
             return None
         wx, wy, ww, wh = rect
+        # Кадр всегда приводится к эталонному размеру GAME_W x GAME_H,
+        # поэтому шаблоны и ROI работают одинаково на любом мониторе.
         mon = {"left": wx, "top": wy, "width": ww, "height": wh}
         raw = np.array(self.sct.grab(mon))
-        return cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
+        img = cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
+        if (ww, wh) != (GAME_W, GAME_H):
+            img = cv2.resize(img, (GAME_W, GAME_H), interpolation=cv2.INTER_AREA)
+        return img
 
     def find_template(self, hwnd, name, threshold=0.80):
         base, _ = os.path.splitext(name)
@@ -2465,10 +2496,23 @@ class CapysApp(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("Capys Misty AA")
-        self.geometry("1360x890+20+10")
+        # Фиксированный размер окна: всегда APP_W x APP_H, независимо от монитора.
+        self.geometry(f"{APP_W}x{APP_H}+20+10")
+        self.minsize(APP_W, APP_H)
+        self.maxsize(APP_W, APP_H)
+        self.resizable(False, False)
         self.configure(fg_color=BG_MAIN)
         self.overrideredirect(True)
         self.attributes("-topmost", True)
+        # Не выходить за пределы рабочего стола на маленьких/больших мониторах
+        try:
+            sw = ctypes.windll.user32.GetSystemMetrics(0)
+            sh = ctypes.windll.user32.GetSystemMetrics(1)
+            nx = max(0, min(20, sw - APP_W))
+            ny = max(0, min(10, sh - APP_H))
+            self.geometry(f"{APP_W}x{APP_H}+{nx}+{ny}")
+        except Exception:
+            pass
 
         self._drag_x = 0
         self._drag_y = 0
@@ -2598,15 +2642,15 @@ class CapysApp(ctk.CTk):
         center_col.pack(fill="y", side="left", padx=(4, 2))
         center_col.pack_propagate(False)
 
-        self.view_stack = ctk.CTkFrame(center_col, width=832, height=680, fg_color="#050507", border_width=2, border_color="#282832", corner_radius=4)
+        self.view_stack = ctk.CTkFrame(center_col, width=VIEW_W + 4, height=VIEW_H + 5, fg_color="#050507", border_width=2, border_color="#282832", corner_radius=4)
         self.view_stack.pack(pady=(4, 4))
         self.view_stack.pack_propagate(False)
 
-        self.viewport_hole = tk.Frame(self.view_stack, bg="#000001", width=828, height=675)
-        self.viewport_hole.place(x=2, y=2, width=828, height=675)
+        self.viewport_hole = tk.Frame(self.view_stack, bg="#000001", width=VIEW_W, height=VIEW_H)
+        self.viewport_hole.place(x=2, y=2, width=VIEW_W, height=VIEW_H)
 
-        self.map_container = ctk.CTkFrame(self.view_stack, width=828, height=675, fg_color="#121216", corner_radius=0)
-        self.big_map_canvas = tk.Canvas(self.map_container, width=828, height=675, bg="#141418", highlightthickness=0, cursor="crosshair")
+        self.map_container = ctk.CTkFrame(self.view_stack, width=VIEW_W, height=VIEW_H, fg_color="#121216", corner_radius=0)
+        self.big_map_canvas = tk.Canvas(self.map_container, width=VIEW_W, height=VIEW_H, bg="#141418", highlightthickness=0, cursor="crosshair")
         self.big_map_canvas.pack(fill="both", expand=True)
         self.big_map_canvas.bind("<ButtonPress-1>", self.on_map_click)
 
@@ -3013,6 +3057,9 @@ class CapysApp(ctk.CTk):
         ry = my - wy
         if not (0 <= rx <= ww and 0 <= ry <= wh):
             return self.log("Ошибка: курсор вне окна Roblox!")
+        # Пересчёт в эталонные координаты GAME_W x GAME_H (клики идут через click_rel)
+        rx = int(round(rx * GAME_W / float(ww)))
+        ry = int(round(ry * GAME_H / float(wh)))
         self.ui_pts.update({self.active_calib_key: (rx, ry)})
         self.save_config()
         self.refresh_calib_ui()
@@ -3080,8 +3127,8 @@ class CapysApp(ctk.CTk):
         return best_idx
 
     def on_map_click(self, event):
-        rx = max(10, min(818, int(event.x)))
-        ry = max(10, min(665, int(event.y)))
+        rx = max(10, min(VIEW_W - 10, int(event.x)))
+        ry = max(10, min(VIEW_H - 10, int(event.y)))
         self._dragging_circle_idx = -1
 
         if self.editing_circle and 0 <= self.selected_idx < len(self.units):
@@ -3128,8 +3175,8 @@ class CapysApp(ctk.CTk):
         drag_idx = getattr(self, "_dragging_circle_idx", -1)
         if not (0 <= drag_idx < len(self.units)):
             return
-        rx = max(10, min(818, int(event.x)))
-        ry = max(10, min(665, int(event.y)))
+        rx = max(10, min(VIEW_W - 10, int(event.x)))
+        ry = max(10, min(VIEW_H - 10, int(event.y)))
         self.units[drag_idx]["x"] = rx
         self.units[drag_idx]["y"] = ry
         self.refresh_units_ui()
@@ -3139,8 +3186,8 @@ class CapysApp(ctk.CTk):
         self._dragging_circle_idx = -1
         self.big_map_canvas.configure(cursor="")
         if 0 <= drag_idx < len(self.units):
-            rx = max(10, min(818, int(event.x)))
-            ry = max(10, min(665, int(event.y)))
+            rx = max(10, min(VIEW_W - 10, int(event.x)))
+            ry = max(10, min(VIEW_H - 10, int(event.y)))
             self.units[drag_idx]["x"] = rx
             self.units[drag_idx]["y"] = ry
             self.save_config()
@@ -3268,7 +3315,7 @@ class CapysApp(ctk.CTk):
         self.big_map_canvas.delete("all")
         cur_map_path = self._get_mode_map_path(self.active_mode_idx)
         if os.path.exists(cur_map_path):
-            pil_img = Image.open(cur_map_path).resize((828, 675))
+            pil_img = Image.open(cur_map_path).resize((VIEW_W, VIEW_H))
             self.map_photo = ImageTk.PhotoImage(pil_img)
             self.big_map_canvas.create_image(0, 0, anchor="nw", image=self.map_photo)
         else:
